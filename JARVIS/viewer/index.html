@@ -2,19 +2,27 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#01050b">
   <title>J.A.R.V.I.S.</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%235fd4ff' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%235fd4ff'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='16' cy='16' r='13' fill='none' stroke='%235fd4ff' stroke-width='3' stroke-dasharray='18 4'/%3E%3Ccircle cx='16' cy='16' r='5' fill='%23d6f6ff'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Michroma&family=Saira:wdth,wght@75..125,400..700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
+  <!-- Every version is pinned, including the libraries' own dependencies: an unpinned one once
+       moved ahead of three.js and froze the galaxy. Change them together, then click a group to test. -->
   <script type="importmap">
   {
     "imports": {
-      "three": "https://esm.sh/three@0.180.0",
-      "three/": "https://esm.sh/three@0.180.0/",
-      "3d-force-graph": "https://esm.sh/3d-force-graph@1.80.1?external=three"
+      "three": "https://esm.sh/three@0.184.0",
+      "three/": "https://esm.sh/three@0.184.0/",
+      "3d-force-graph": "https://esm.sh/3d-force-graph@1.82.0?external=three&deps=three-forcegraph@1.45.4,three-render-objects@1.46.1,kapsule@1.16.3",
+      "./lib.js": "./lib.js",
+      "./core.js": "./core.js",
+      "./hud.js": "./hud.js",
+      "./voice.js": "./voice.js",
+      "./galaxy.js": "./galaxy.js"
     }
   }
   </script>
@@ -22,106 +30,203 @@
   <script src="graph-data.js"></script>
   <script type="module" src="app.js"></script>
 </head>
-<body data-state="idle">
+<body data-state="idle" data-view="boot">
+  <canvas id="core" aria-hidden="true"></canvas>
   <div id="graph"></div>
-  <div id="vignette"></div>
 
-  <!-- Boot screen: also the click that unlocks browser audio -->
+  <!-- Boot screen: also the click that lets the browser play JARVIS's voice -->
   <div id="boot" role="dialog" aria-label="Start JARVIS">
-    <div class="reactor reactor--boot" aria-hidden="true">
-      <span class="ring ring-1"></span><span class="ring ring-2"></span><span class="ring ring-3"></span><span class="core"></span>
-    </div>
-    <h1 class="boot-title">J.A.R.V.I.S.</h1>
+    <h1 class="boot-title" aria-label="J.A.R.V.I.S."></h1>
     <p class="boot-sub">Just A Rather Very Intelligent System</p>
-    <ol id="boot-log" aria-live="polite"></ol>
-    <button id="engage" type="button" disabled>Initialising…</button>
-    <p class="boot-hint">One click wakes the voice. Use Chrome or Edge for the microphone.</p>
+    <ol id="boot-steps" aria-live="polite">
+      <li id="step-notes"><span>Notes</span><b>…</b></li>
+      <li id="step-links"><span>Connections</span><b>…</b></li>
+      <li id="step-voice"><span>Voice</span><b>…</b></li>
+      <li id="step-brain"><span>Brain</span><b>…</b></li>
+    </ol>
+    <button id="engage" class="btn btn-main cut" type="button" disabled>Starting up</button>
   </div>
 
-  <!-- Top-left HUD -->
-  <header id="hud">
-    <div class="hud-brand"><span class="hud-dot"></span>J.A.R.V.I.S.</div>
-    <dl class="hud-stats">
-      <div><dt>Notes</dt><dd id="stat-notes">–</dd></div>
-      <div><dt>Links</dt><dd id="stat-links">–</dd></div>
-      <div><dt>Time</dt><dd id="stat-clock">–</dd></div>
-    </dl>
-    <div class="hud-brain">
-      <span class="brain-dot" id="brain-dot"></span><span id="stat-brain">Brain: connecting…</span>
-      <button type="button" class="hud-link" id="open-connect" title="Connection settings" aria-label="Connection settings">
-        <svg viewBox="0 0 24 24" width="15" height="15"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+  <!-- The HUD: scroll it to take the reactor apart and go through the work -->
+  <main id="hud" tabindex="-1">
+    <section id="sec-core" class="sec" aria-label="Command deck">
+      <div class="col col-l">
+        <div class="clock wipe">
+          <p class="clock-time"><span id="clock-hm">--:--</span><span id="clock-s">--</span></p>
+          <p class="clock-date" id="clock-date"></p>
+          <p class="hello" id="hello"></p>
+        </div>
+        <div class="machine wipe">
+          <h2>This machine</h2>
+          <ul id="gauges"></ul>
+        </div>
+      </div>
+      <div class="col col-r">
+        <div class="latest wipe">
+          <h2>Latest work</h2>
+          <ol id="latest"></ol>
+        </div>
+        <div class="langs wipe">
+          <h2>Projects by language</h2>
+          <ul id="langs" class="bars"></ul>
+        </div>
+      </div>
+      <p class="scroll-cue" aria-hidden="true"><i></i>Scroll</p>
+    </section>
+
+    <section id="sec-projects" class="sec" aria-labelledby="projects-title">
+      <div class="stage">
+        <header class="stage-head">
+          <h2 id="projects-title">Your projects</h2>
+          <p id="projects-sub"></p>
+        </header>
+        <div id="deck" role="list"></div>
+        <nav id="deck-ticks" aria-label="Choose a project"></nav>
+      </div>
+    </section>
+
+    <section id="sec-timeline" class="sec" aria-labelledby="timeline-title">
+      <div class="inner">
+        <h2 id="timeline-title">How it grew</h2>
+        <p class="lede" id="timeline-sub"></p>
+        <div id="timeline"></div>
+        <p class="readout" id="timeline-readout" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section id="sec-skills" class="sec" aria-labelledby="skills-title">
+      <div class="inner">
+        <h2 id="skills-title">What you work with</h2>
+        <p class="lede">Each bar counts the projects linked to that skill. Choose one to see them in the galaxy.</p>
+        <ul id="skills" class="bars bars-big"></ul>
+      </div>
+    </section>
+
+    <section id="sec-gate" class="sec" aria-labelledby="gate-title">
+      <div class="inner">
+        <h2 id="gate-title">Step inside</h2>
+        <p class="lede" id="gate-sub"></p>
+        <button type="button" class="btn btn-main cut" data-go="galaxy">Open the galaxy</button>
+      </div>
+    </section>
+  </main>
+
+  <svg id="frame" aria-hidden="true"><path class="frame-line"></path><path class="frame-hot"></path></svg>
+
+  <!-- Always on screen -->
+  <header id="top">
+    <div class="brand"><span class="brand-dot"></span><span class="brand-name">J.A.R.V.I.S.</span><span id="status" role="status"></span></div>
+    <div class="switch" role="group" aria-label="View">
+      <button type="button" data-go="hud" aria-pressed="true">HUD</button>
+      <button type="button" data-go="galaxy" aria-pressed="false">Galaxy</button>
+    </div>
+    <div class="tools">
+      <button type="button" class="tool" id="open-voices" aria-expanded="false" aria-controls="voices" title="Choose a voice (V)">
+        <svg viewBox="0 0 24 24"><path d="M4 10v4M8 6.5v11M12 3.5v17M16 7.5v9M20 10.5v3"/></svg><span id="voice-name">Voice</span>
+      </button>
+      <button type="button" class="tool tool-icon" id="open-settings" aria-expanded="false" aria-controls="settings" aria-label="Settings" title="Settings">
+        <svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/></svg>
+      </button>
+      <button type="button" class="tool tool-icon" id="open-connect" aria-label="Connection to the brain" title="Connection to the brain">
+        <span class="brain-dot" id="brain-dot"></span>
+        <svg viewBox="0 0 24 24"><path d="M10 14a5 5 0 0 0 7 0l3-3a5 5 0 0 0-7-7l-1 1M14 10a5 5 0 0 0-7 0l-3 3a5 5 0 0 0 7 7l1-1"/></svg>
       </button>
     </div>
   </header>
 
-  <!-- Top-right: groups legend + toggles -->
-  <aside id="legend" aria-label="Note groups and settings">
-    <h2 class="legend-title">Constellations</h2>
+  <nav id="tabs" aria-label="HUD sections">
+    <a href="#sec-core" class="on">Core</a>
+    <a href="#sec-projects">Projects</a>
+    <a href="#sec-timeline">Timeline</a>
+    <a href="#sec-skills">Skills</a>
+  </nav>
+
+  <!-- Galaxy view: groups -->
+  <aside id="legend" class="cut" aria-label="Groups of notes">
+    <h2>Constellations</h2>
+    <p id="legend-sub"></p>
     <ul id="legend-groups"></ul>
-    <div class="legend-toggles">
-      <label class="toggle"><input type="checkbox" id="opt-voice" checked><span></span>Speak answers</label>
-      <label class="toggle"><input type="checkbox" id="opt-wake"><span></span>Wake word “Jarvis”</label>
-      <label class="toggle"><input type="checkbox" id="opt-drift" checked><span></span>Idle drift</label>
-    </div>
+    <button type="button" class="link" id="overview">Show everything</button>
   </aside>
 
   <!-- Note panel -->
-  <aside id="panel" aria-label="Note" aria-hidden="true">
-    <button class="panel-close" id="panel-close" type="button" aria-label="Close note">
-      <svg viewBox="0 0 24 24" width="18" height="18"><path d="M6 6l12 12M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-    </button>
-    <div class="panel-group" id="panel-group"></div>
-    <h2 class="panel-title" id="panel-title"></h2>
-    <div class="panel-path" id="panel-path"></div>
+  <aside id="panel" class="cut" aria-label="Note" aria-hidden="true" inert>
+    <button class="close" id="panel-close" type="button" aria-label="Close note"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <p class="panel-group" id="panel-group"></p>
+    <h2 id="panel-title"></h2>
+    <div class="panel-actions" id="panel-actions"></div>
     <div class="panel-body" id="panel-body"></div>
-    <h3 class="panel-sub">Connected</h3>
-    <div class="panel-links" id="panel-links"></div>
+    <h3>Connected</h3>
+    <div class="chips" id="panel-links"></div>
   </aside>
 
-  <!-- Bottom dock -->
-  <section id="dock">
-    <div id="answer" aria-live="polite">
-      <div class="answer-q" id="answer-q"></div>
-      <div class="answer-text" id="answer-text"></div>
-      <div class="answer-sources" id="answer-sources"></div>
+  <!-- Conversation -->
+  <section id="dock" aria-label="Talk to JARVIS">
+    <div id="tries" class="chips" aria-label="Things to ask"></div>
+    <div id="answer" class="cut" aria-live="polite">
+      <button class="close" id="answer-close" type="button" aria-label="Close answer"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <p class="answer-q" id="answer-q"></p>
+      <p class="answer-text" id="answer-text"></p>
+      <div class="chips" id="answer-sources"></div>
     </div>
-    <div id="status"></div>
-    <form id="ask" autocomplete="off">
-      <div class="reactor reactor--orb" id="orb" aria-hidden="true">
-        <span class="ring ring-1"></span><span class="ring ring-2"></span><span class="ring ring-3"></span><span class="core"></span>
-      </div>
-      <input id="q" type="text" placeholder="Ask about your notes — or “remember that…”" aria-label="Ask JARVIS">
-      <button type="button" id="mic" class="icon-btn" aria-label="Talk (M)" title="Talk (M)">
-        <svg viewBox="0 0 24 24" width="20" height="20"><rect x="9" y="3" width="6" height="11" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      </button>
-      <button type="submit" class="icon-btn icon-btn--send" aria-label="Send">
-        <svg viewBox="0 0 24 24" width="20" height="20"><path d="M4 12h14M13 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
-      </button>
+    <form id="ask" class="cut" autocomplete="off">
+      <span class="orb" aria-hidden="true"><i></i></span>
+      <input id="q" type="text" placeholder="Ask about your work, or say “remember that…”" aria-label="Ask JARVIS" enterkeyhint="send">
+      <button type="button" id="mic" class="ask-btn" aria-label="Talk (M)" title="Talk (M)"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
+      <button type="submit" class="ask-btn ask-send" aria-label="Send"><svg viewBox="0 0 24 24"><path d="M4 12h14M13 6l6 6-6 6"/></svg></button>
     </form>
-    <div class="keys"><kbd>/</kbd> ask <kbd>M</kbd> talk <kbd>Esc</kbd> hush &amp; reset <kbd>R</kbd> overview</div>
   </section>
+
+  <!-- Voices -->
+  <aside id="voices" class="sheet cut" role="dialog" aria-label="Voices" inert>
+    <button class="close" data-close="voices" type="button" aria-label="Close voices"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <h2>Voice</h2>
+    <div class="voice-tune">
+      <label class="range" for="voice-rate"><span>Pace</span><input type="range" id="voice-rate" min="0.8" max="1.3" step="0.05"><output id="voice-rate-out" for="voice-rate"></output></label>
+      <label class="toggle"><input type="checkbox" id="voice-comms"><span></span>Helmet radio effect on neural voices</label>
+    </div>
+    <div id="voice-list"></div>
+  </aside>
+
+  <!-- Settings -->
+  <aside id="settings" class="sheet sheet-small cut" role="dialog" aria-label="Settings" inert>
+    <button class="close" data-close="settings" type="button" aria-label="Close settings"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <h2>Settings</h2>
+    <label class="toggle"><input type="checkbox" id="opt-voice" checked><span></span>Speak answers</label>
+    <label class="toggle"><input type="checkbox" id="opt-wake"><span></span>Listen for “Jarvis”</label>
+    <label class="toggle"><input type="checkbox" id="opt-drift" checked><span></span>Let the galaxy drift</label>
+    <label class="toggle" id="row-reticle"><input type="checkbox" id="opt-reticle" checked><span></span>Targeting cursor</label>
+    <h3>Keys</h3>
+    <dl class="keys">
+      <div><dt><kbd>/</kbd></dt><dd>Ask</dd></div><div><dt><kbd>M</kbd></dt><dd>Talk</dd></div>
+      <div><dt><kbd>G</kbd></dt><dd>HUD or galaxy</dd></div><div><dt><kbd>V</kbd></dt><dd>Voices</dd></div>
+      <div><dt><kbd>R</kbd></dt><dd>Whole galaxy</dd></div><div><dt><kbd>Esc</kbd></dt><dd>Hush and close</dd></div>
+    </dl>
+  </aside>
 
   <!-- Connect dialog: which brain (Render URL) and the passphrase; saved on this device only -->
   <div id="connect" role="dialog" aria-modal="true" aria-labelledby="connect-title" aria-hidden="true">
-    <form id="connect-form" class="connect-card" autocomplete="off">
+    <form id="connect-form" class="connect-card cut" autocomplete="off">
       <h2 id="connect-title">Connect to the brain</h2>
+      <p class="connect-brain" id="stat-brain"></p>
       <p class="connect-msg" id="connect-msg"></p>
-      <label id="connect-url-row">Brain URL
+      <label id="connect-url-row">Brain address
         <input id="connect-url" type="url" placeholder="https://rahul9994-jarvis.onrender.com" spellcheck="false">
       </label>
       <label>Passphrase
         <input id="connect-key" type="password" placeholder="JARVIS_ACCESS_KEY from Render" autocomplete="current-password">
       </label>
-      <p class="connect-note">Saved in this browser only. Use “Forget” on shared computers.</p>
+      <p class="connect-note">Saved in this browser only. Use Forget on shared computers.</p>
       <div class="connect-actions">
-        <button type="button" id="connect-forget" class="ghost">Forget</button>
+        <button type="button" id="connect-forget" class="btn">Forget</button>
         <span></span>
-        <button type="button" id="connect-cancel" class="ghost">Cancel</button>
-        <button type="submit" class="primary">Connect</button>
+        <button type="button" id="connect-cancel" class="btn">Cancel</button>
+        <button type="submit" class="btn btn-main">Connect</button>
       </div>
     </form>
   </div>
 
   <div id="toast" role="status"></div>
+  <div id="reticle" aria-hidden="true"><i></i><i></i><i></i><i></i><b></b></div>
 </body>
 </html>

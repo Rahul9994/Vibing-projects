@@ -1,6 +1,13 @@
 # J.A.R.V.I.S. — a talking second brain
 
-A 3D galaxy of your markdown notes that you can talk to. Ask a question out loud and JARVIS answers from your notes in a dry British butler's voice, flies the camera to the note the answer came from, and lights it up. Say "remember that…" and a new star is born. It runs on Python's standard library plus one web page: no pip, no npm, no build step.
+An Iron Man style HUD and a 3D galaxy of your markdown notes, both of which you can talk to. Ask a question out loud and JARVIS answers from your notes in a dry British butler's voice. Say "remember that…" and a new star is born. It runs on Python's standard library plus one web page: no pip, no npm, no build step.
+
+**Two views, one button** (or press `G`):
+
+- **HUD** is where you land after the boot sequence: the reactor core, your latest work, and this machine's vitals. Scroll and the reactor comes apart while you go through your projects, your timeline and your skills.
+- **Galaxy** has one star per note, with you in the middle. Ask something there and the camera flies to the note the answer came from.
+
+Every number on screen is real: dates come from your notes and GitHub, the gauges are measured, and the bars count your own notes.
 
 ## Start it
 
@@ -23,7 +30,7 @@ Then use **Chrome or Edge** at http://localhost:4700 and click **Engage**. The c
 2. When it asks for the secret values, paste your **`GROQ_API_KEY`** and **`OPENROUTER_API_KEY`** into Render's form. `GITHUB_TOKEN` is optional (see below); leave it blank for now. Then click **Apply**.
 3. Wait until the service says **Live**. Its address will be `https://rahul9994-jarvis.onrender.com`. The name was free on 2026-10-03; if Render adds a suffix, use the address it shows.
 4. In the service, open **Environment** and reveal **`JARVIS_ACCESS_KEY`**. Render generated it, and it's your **passphrase**.
-5. Open the page, click the **link icon** in the top-left panel, and enter the brain's URL and the passphrase. Each browser remembers them, so you do this once per device. Once the URL is final, putting it in `viewer/config.js` saves typing it on new devices.
+5. Open the page, click the **link icon** at the top right, and enter the brain's URL and the passphrase. Each browser remembers them, so you do this once per device. Once the URL is final, putting it in `viewer/config.js` saves typing it on new devices.
 
 **Good to know:**
 
@@ -69,7 +76,7 @@ Left out on purpose:
 - **OpenRouter** shares one allowance across all models (see below), so hitting it pauses all of OpenRouter until the reset.
 - Each question tries **at most 2 models per provider and 4 in total**, so a Groq outage falls straight through to OpenRouter.
 
-**OpenRouter's allowance: 50 requests per day.** OpenRouter's free tier allows 50 free-model requests per UTC day, resetting at 5:30 am IST. The HUD shows what's left, e.g. "26/50 free today". To make that go further, JARVIS:
+**OpenRouter's allowance: 50 requests per day.** OpenRouter's free tier allows 50 free-model requests per UTC day, resetting at 5:30 am IST. The connection panel (link icon) shows what's left. To make that go further, JARVIS:
 - starts each question with whichever model answered last time;
 - skips a model for 90 seconds after it fails, and gives a stalled model 22 seconds before moving on;
 - when the daily cap is reached, stops calling OpenRouter until it resets and relies on Groq, or the index if Groq is busy too.
@@ -77,7 +84,7 @@ Left out on purpose:
 **OpenCode Zen.** Your Zen key works, but Zen's free models refuse outside the OpenCode app ("free tier can only be used from within OpenCode"). Its `models` list is therefore empty. Adding paid Zen model IDs would work, but those are billed.
 
 - **Free models change often.** `python brain.py --free` lists what's free right now (it uses no requests); edit `providers.openrouter.models` to match.
-- **Privacy:** free endpoints may log prompts, and some use them for training. Your questions and the matching note text are sent to the provider. That's fine for the sample notes; think before pointing it at private notes.
+- **Privacy:** free endpoints may log prompts, and some use them for training. Your questions and the matching note text are sent to the provider. That's fine for these notes, which are public anyway; think before pointing it at private ones.
 
 **Other brains** (optional, for later in the chain):
 
@@ -87,28 +94,56 @@ Left out on purpose:
 | `claude-cli`: `claude -p` on your Claude Code subscription | `claude` on PATH |
 | `ollama`: a local model, free and private | `ollama pull llama3.2`, then set `"ollama_model": "llama3.2"` |
 
-## Use your own notes
+## Your notes
 
-Set `"notes_dir"` in `config.json` to any folder of `.md` files (an Obsidian vault works), using forward slashes, e.g. `"C:/Users/rockz/Documents/Vault"`. Then restart the server. It re-indexes on every start; `python build.py` re-indexes by hand. The 29 notes in `notes/` are a sample vault for a fictional coffee roastery.
+The notes in `notes/` are about Rahul: 56 of them, written from his public GitHub repositories and portfolio on 2 January 2027. Each folder is a constellation. Edit them, add more, or point JARVIS somewhere else.
 
-## Things to try (sample notes)
+A note is a markdown file. `[[Another note]]` links two notes. A few optional lines at the top let the HUD show it properly:
 
-- "When will the drive-through open?"
-- "How much cash do we have in the bank?"
-- "Should we take the bank loan or the equipment finance for the new roaster?"
-- "Who is Priya and why does she want a second roaster?"
-- "Tell me a joke" (small talk: the camera stays put)
-- "Remember that prompt packs make excellent free gifts" (a new star is born in `notes/captures/`)
+```
+---
+kind: project            (or profile, skill, experience, learning)
+repo: https://github.com/Rahul9994/solaris
+live: https://rahul9994.github.io/solaris/
+created: 2026-10-23      (places it on the timeline)
+updated: 2026-10-24      (used by "Latest work")
+language: TypeScript
+featured: 3              (puts it on the project wheel, in this order)
+image: solaris           (viewer/img/solaris.webp; 880 × 550 works well)
+line: One sentence for its card.
+---
+```
 
-## Voice test plan
+Exactly one note should have `kind: profile`. That's you: the star in the middle, and how JARVIS answers "who am I?".
 
-1. Click **Engage**. You should hear "Good evening, sir. 29 notes indexed…". No sound? Click the page once and check the volume and the site's sound permission.
-2. Type a question and press Enter. You should see "● thinking…", then the answer is spoken, the reactor pulses, the camera dives to the source note, and its panel opens.
-3. Click the **mic** (or press **M**), allow the microphone, and ask a question aloud. You should see "● listening…", your words appear in the box, and it answers out loud.
-4. While it's talking, press **M** or start typing. It stops mid-sentence (barge-in).
-5. Turn on **Wake word "Jarvis"** (top right) and say "Jarvis, what are our goals for 2026?" with your hands off the keyboard. Or say "Jarvis…", wait for "Yes, sir?", then ask.
+To use another folder, such as an Obsidian vault, set `"notes_dir"` in `config.json` with forward slashes, e.g. `"C:/Users/rockz/Documents/Vault"`, and restart. Notes are indexed on every start; `python build.py` does it by hand.
 
-Keys: `/` ask · `M` talk · `Esc` stop talking and reset · `R` overview · click a constellation in the legend to light up that group.
+## Voices
+
+Click the voice name at the top right, or press `V`. All of them are free.
+
+| Kind | How it runs | Good to know |
+|---|---|---|
+| **Quick neural** (14) | [Piper](https://github.com/rhasspy/piper), on your processor | 63 to 77 MB each, downloaded once; the first seven share one file. |
+| **Studio neural** (27) | [Kokoro](https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX), on your graphics chip | One 326 MB download for all of them. Needs WebGPU (current Chrome or Edge). On built-in graphics they start slower and the animation can stutter; on a laptop with two graphics chips, set the browser to "High performance" in Windows' Graphics settings. |
+| **In this browser** | Whatever your browser has | No download. Edge has the most, including natural British ones such as Ryan. |
+
+The neural voices run inside the page: turning an answer into speech happens on your computer and sends nothing anywhere. Licences are on each voice's model card: Kokoro is Apache 2.0; the Piper voices here are public domain, CC BY 4.0 (VCTK and Alba, University of Edinburgh) or CC BY-SA 4.0 (Northerner, OpenSLR 83).
+
+## Things to try
+
+- "Who am I?"
+- "What did I work on most recently?"
+- "How does my drone project work?"
+- "Which project uses an ESP32?"
+- "Tell me a joke"
+- "Remember that the demo is on Friday" (a new star is born in `notes/captures/`)
+
+## Keys
+
+`/` ask · `M` talk · `G` HUD or galaxy · `V` voices · `R` whole galaxy · `Esc` hush and close
+
+Turn on **Listen for "Jarvis"** in Settings to talk hands-free: say "Jarvis, what did I build with drones?", or say "Jarvis", wait for "Yes, sir?", then ask. Typing or pressing `M` while he's talking interrupts him.
 
 ## Files
 
@@ -118,8 +153,12 @@ Keys: `/` ask · `M` talk · `Esc` stop talking and reset · `R` overview · cli
 | `brain.py` | BM25 note search, the butler persona, the provider chain (Zen, OpenRouter, Claude, CLI, Ollama, offline); `--test` and `--free` |
 | `server.py` | serves **only** `viewer/`, plus `/chat`, `/remember`, `/api/status`, `/api/graph` and `/api/health`. Localhost-only by default; in hosted mode it adds the passphrase, CORS and rate limits |
 | `github_sync.py` | optional: commits "remember that…" notes to GitHub so they survive Render restarts |
-| `viewer/config.js` | where the page finds the brain when opened from GitHub Pages |
-| `viewer/` | the page: 3d-force-graph + three.js (from a CDN), bloom, starfield, voice |
+| `viewer/app.js` | start-up, the conversation, the mic, and switching between the two views |
+| `viewer/hud.js` | the HUD: panels, project wheel, timeline, scroll effects, targeting cursor |
+| `viewer/core.js` | the reactor core, drawn with plain WebGL2 (no library) |
+| `viewer/galaxy.js` | the galaxy: 3d-force-graph and three.js from a CDN, loaded only when first needed |
+| `viewer/voice.js`, `viewer/tts-worker.js` | the voice picker, and the neural voices running off the main thread |
+| `viewer/config.js` | where the page finds the brain when opened from GitHub Pages, and whose repos "Latest work" lists |
 | `config.example.json` | all settings: models, order, notes folder. Optional: copy it to `config.json` to customise (`config.json` is git-ignored; the built-in defaults match the example) |
 
 ## Troubleshooting
@@ -127,8 +166,11 @@ Keys: `/` ask · `M` talk · `Esc` stop talking and reset · `R` overview · cli
 | Symptom | Fix |
 |---|---|
 | Mic button does nothing | Use Chrome or Edge. Click the lock icon in the address bar and allow the microphone. |
-| No sound | Click the page once (browsers block audio until you interact) and check that **Speak answers** is on. |
-| Blank page | The 3D libraries load from esm.sh, so you need internet. Hard-reload with Ctrl+Shift+R. |
+| No sound | Click the page once (browsers block audio until you interact) and check that **Speak answers** is on in Settings. |
+| The galaxy won't open | Its 3D libraries load from esm.sh, so you need internet. Hard-reload with Ctrl+Shift+R. |
+| The galaxy freezes when a star lights up | The versions in `index.html`'s import map no longer match. Keep `three` at 0.184 or newer with `three-forcegraph` 1.45. |
+| A neural voice is slow to start | The first sentence loads the model. Quick voices answer faster than Studio ones. |
+| Choppy on an old laptop | It lowers its own resolution when frames drop. Windows' "Animation effects" setting, switched off, also calms everything down. |
 | "rejected the API key" | Re-run `setx` with the right key, then `python brain.py --test`. |
 | "all models busy" | Free tiers are rate-limited. Wait a minute, add the other provider's key, or reorder the `models` lists. |
 | Answers are generic | `notes_dir` points at the wrong folder. Use the full path, then restart. |

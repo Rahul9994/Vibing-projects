@@ -1,13 +1,12 @@
-// J.A.R.V.I.S. viewer -- the galaxy, the voice and the magic.
-// The galaxy comes from graph-data.js (written by build.py / server.py, or by the Pages
-// workflow); when hosted, the live brain's /api/graph replaces it (it includes new captures).
-import * as THREE from 'three';
-import ForceGraph3D from '3d-force-graph';
-import { UnrealBloomPass } from 'three/examples/jsm/postprocessing/UnrealBloomPass.js';
-
-const $ = (sel) => document.querySelector(sel);
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const escapeHtml = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+// J.A.R.V.I.S. viewer: start-up, the conversation, and switching between the HUD and the galaxy.
+// The notes come from graph-data.js (written by build.py / server.py, or by the Pages workflow);
+// when hosted, the live brain's /api/graph replaces them (it includes new captures).
+import {
+  $, $$, addEdge, data, emit, escapeHtml, everyFrame, groupColor, groupCounts, neighbours, nodeById, nodeByTitle, on, prefs, reducedMotion, replaceData, sleep, store,
+} from './lib.js';
+import { createCore } from './core.js';
+import { applyPose, corePose, currentSection, decode, gauge, initHud, resetScroll, startHud } from './hud.js';
+import { Voice, initVoices, renderVoices, warmVoice } from './voice.js';
 
 const REMEMBER_RE = /^\s*(?:(?:hey\s+)?jarvis[\s,.!:]*)?(?:please\s+)?remember\b/i;
 const SESSION = (() => {
@@ -18,21 +17,12 @@ const SESSION = (() => {
   } catch { return Math.random().toString(36).slice(2); }
 })();
 
-const prefs = {
-  get(key, fallback) { try { const v = localStorage.getItem('jarvis-' + key); return v === null ? fallback : v === '1'; } catch { return fallback; } },
-  set(key, val) { try { localStorage.setItem('jarvis-' + key, val ? '1' : '0'); } catch { /* private mode */ } },
-};
-
 // ------------------------------------------------------------------ connection to the brain
 
 // Served by server.py (localhost or Render) -> talk to the same origin.
 // Served by a static host (GitHub Pages) -> talk to the Render URL from config.js, or the one
 // saved on this device. Which one we are is detected by asking our own origin for /api/health.
 let ON_STATIC_HOST = true;
-const store = {
-  get(k) { try { return localStorage.getItem('jarvis-' + k) || ''; } catch { return ''; } },
-  set(k, v) { try { if (v) localStorage.setItem('jarvis-' + k, v); else localStorage.removeItem('jarvis-' + k); } catch { /* private mode */ } },
-};
 const defaultApi = () => ((window.JARVIS_CONFIG || {}).api || '').replace(/\/+$/, '');
 const conn = { base: '', key: store.get('key') };
 let hostPromise = null;
@@ -55,320 +45,23 @@ async function apiFetch(path, opts = {}) {
   const headers = { ...(opts.headers || {}) };
   if (conn.key) headers['X-Jarvis-Key'] = conn.key;
   const res = await fetch(apiUrl(path), { ...opts, headers });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) { const err = new Error(data.error || `HTTP ${res.status}`); err.status = res.status; throw err; }
-  return data;
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) { const err = new Error(body.error || `HTTP ${res.status}`); err.status = res.status; throw err; }
+  return body;
 }
+const status = { title: 'sir', brain: '', backend: 'offline', link: 'connecting' };
 
-// ------------------------------------------------------------------ data & colours
+// ------------------------------------------------------------------ state: drives the core and the status line
 
-const PALETTE = ['#4cc9f0', '#f72585', '#ffd166', '#06d6a0', '#b388ff', '#ff8c42', '#72efdd', '#ff5d73', '#9ef01a', '#7b8cff', '#f4a261', '#48bfe3'];
-const DATA = typeof GRAPH !== 'undefined' ? GRAPH : { nodes: [], links: [], meta: { count: 0, links: 0, groups: [] } };
-const groups = [...new Set(DATA.nodes.map((n) => n.group))].sort();
-function groupColor(g) {
-  if (!groups.includes(g)) groups.push(g);
-  return PALETTE[groups.indexOf(g) % PALETTE.length];
+let state = 'idle';
+const STATUS_TEXT = { listening: 'Listening', thinking: 'Thinking', speaking: 'Speaking', filing: 'Filing that away' };
+function setState(s, label) {
+  state = s === 'filing' ? 'thinking' : s;
+  document.body.dataset.state = state;
+  $('#status').textContent = label ?? STATUS_TEXT[s] ?? '';
+  $('#mic').classList.toggle('live', s === 'listening');
+  core?.setState(state);
 }
-
-const adj = new Map();
-const endId = (end) => (typeof end === 'object' ? end.id : end);
-function addEdge(l) {
-  const a = endId(l.source), b = endId(l.target);
-  if (!adj.has(a)) adj.set(a, new Set());
-  if (!adj.has(b)) adj.set(b, new Set());
-  adj.get(a).add(b); adj.get(b).add(a);
-}
-DATA.links.forEach(addEdge);
-
-const status = { count: DATA.meta.count, title: 'sir', brain: '', backend: 'offline', link: 'connecting' };
-
-// ------------------------------------------------------------------ textures & node objects
-
-function makeGlowTexture() {
-  const c = document.createElement('canvas');
-  c.width = c.height = 128;
-  const g = c.getContext('2d');
-  const grad = g.createRadialGradient(64, 64, 0, 64, 64, 64);
-  grad.addColorStop(0, 'rgba(255,255,255,1)');
-  grad.addColorStop(0.18, 'rgba(255,255,255,0.55)');
-  grad.addColorStop(0.45, 'rgba(255,255,255,0.12)');
-  grad.addColorStop(1, 'rgba(255,255,255,0)');
-  g.fillStyle = grad;
-  g.fillRect(0, 0, 128, 128);
-  return new THREE.CanvasTexture(c);
-}
-const glowTex = makeGlowTexture();
-const sphereGeo = new THREE.SphereGeometry(1, 24, 24);
-
-function makeLabel(text) {
-  const c = document.createElement('canvas');
-  const g = c.getContext('2d');
-  const font = '600 44px Rajdhani, "Segoe UI", sans-serif';
-  g.font = font;
-  const w = Math.ceil(g.measureText(text).width) + 24;
-  c.width = w; c.height = 60;
-  g.font = font;
-  g.textBaseline = 'middle';
-  g.shadowColor = 'rgba(0,0,0,0.9)';
-  g.shadowBlur = 8;
-  g.fillStyle = '#e6f3ff';
-  g.fillText(text, 12, 31);
-  const tex = new THREE.CanvasTexture(c);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthWrite: false, opacity: 0.8 });
-  const sprite = new THREE.Sprite(mat);
-  const h = 4.2;
-  sprite.scale.set(h * (w / 60), h, 1);
-  return sprite;
-}
-
-const nodeRadius = (n) => 2.4 + Math.sqrt(n.degree || 0) * 1.25;
-const SHOW_ALL_LABELS = DATA.nodes.length <= 90;
-
-function makeNodeObject(n) {
-  const color = new THREE.Color(groupColor(n.group));
-  const r = nodeRadius(n);
-  const group = new THREE.Group();
-  const core = new THREE.Mesh(sphereGeo, new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.95 }));
-  core.scale.setScalar(r);
-  const glow = new THREE.Sprite(new THREE.SpriteMaterial({
-    map: glowTex, color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false,
-  }));
-  glow.scale.setScalar(r * 7);
-  const label = makeLabel(n.label);
-  label.position.set(0, r + 4.5, 0);
-  label.visible = SHOW_ALL_LABELS;
-  group.add(glow, core, label);
-  n.__parts = { core, glow, label, r, glowBase: r * 7 };
-  return group;
-}
-
-// ------------------------------------------------------------------ the galaxy
-
-const hl = { nodes: new Set(), links: new Set(), focus: null };
-let hoverNode = null;
-
-const linkColor = (l) => (hl.links.has(l) ? 'rgba(150,230,255,0.95)' : hl.nodes.size ? 'rgba(110,140,190,0.06)' : 'rgba(130,165,215,0.26)');
-const linkWidth = (l) => (hl.links.has(l) ? 1.1 : 0);
-const linkParticles = (l) => (hl.links.has(l) ? 3 : 0);
-
-const Graph = new ForceGraph3D(document.getElementById('graph'), { controlType: 'orbit' })
-  .backgroundColor('#02040a')
-  .showNavInfo(false)
-  .nodeThreeObject(makeNodeObject)
-  .nodeLabel((n) => (SHOW_ALL_LABELS ? '' : `${escapeHtml(n.label)}`))
-  .linkColor(linkColor)
-  .linkWidth(linkWidth)
-  .linkOpacity(1)
-  .linkDirectionalParticles(linkParticles)
-  .linkDirectionalParticleWidth(1.6)
-  .linkDirectionalParticleSpeed(0.007)
-  .linkDirectionalParticleColor(() => '#bfefff')
-  .d3VelocityDecay(0.3)
-  .warmupTicks(60)
-  .cooldownTime(8000)
-  .onNodeClick((n) => { stopSpeakingIfBusy(); focusNode(n.id); })
-  .onNodeHover((n) => {
-    hoverNode = n || null;
-    document.getElementById('graph').style.cursor = n ? 'pointer' : '';
-    refreshStyles();
-  })
-  .onBackgroundClick(() => clearFocus())
-  .graphData(DATA);
-
-Graph.d3Force('charge').strength(-140);
-Graph.d3Force('link').distance(48);
-
-// Bloom: everything bright gets a soft halo.
-const bloom = new UnrealBloomPass(new THREE.Vector2(Math.max(innerWidth, 1), Math.max(innerHeight, 1)), 1.05, 0.6, 0.12);
-Graph.postProcessingComposer().addPass(bloom);
-
-// Deep-space backdrop: two star layers and a few faint nebulae.
-const sky = new THREE.Group();
-function starLayer(count, size, rMin, rMax, opacity) {
-  const pos = new Float32Array(count * 3);
-  const col = new Float32Array(count * 3);
-  const tint = [new THREE.Color('#ffffff'), new THREE.Color('#bcd7ff'), new THREE.Color('#ffe7c4'), new THREE.Color('#9fd8ff')];
-  for (let i = 0; i < count; i++) {
-    const u = Math.random() * 2 - 1, th = Math.random() * Math.PI * 2;
-    const r = rMin + Math.random() * (rMax - rMin), s = Math.sqrt(1 - u * u);
-    pos.set([r * s * Math.cos(th), r * u, r * s * Math.sin(th)], i * 3);
-    const c = tint[(Math.random() * tint.length) | 0];
-    col.set([c.r, c.g, c.b], i * 3);
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  return new THREE.Points(geo, new THREE.PointsMaterial({
-    size, sizeAttenuation: false, vertexColors: true, transparent: true, opacity, depthWrite: false,
-  }));
-}
-sky.add(starLayer(5200, 1.3, 1800, 4200, 0.75), starLayer(500, 2.6, 1800, 4200, 0.95));
-[['#1b4b8f', -2600, 900, -2400], ['#5b1f73', 2400, -700, -2000], ['#0f5e6e', 300, 1600, 2800], ['#3a2a7a', -1800, -1500, 2200]]
-  .forEach(([color, x, y, z]) => {
-    const neb = new THREE.Sprite(new THREE.SpriteMaterial({
-      map: glowTex, color: new THREE.Color(color), transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false,
-    }));
-    neb.position.set(x, y, z);
-    neb.scale.setScalar(3400);
-    sky.add(neb);
-  });
-Graph.scene().add(sky);
-
-addEventListener('resize', () => {
-  if (!innerWidth || !innerHeight) return; // hidden tab / minimised window
-  Graph.width(innerWidth).height(innerHeight);
-  bloom.setSize(innerWidth, innerHeight);
-});
-
-// ------------------------------------------------------------------ highlight / focus
-
-function setHighlight(ids, focusId = null) {
-  hl.nodes = new Set(ids);
-  hl.focus = focusId;
-  hl.links = new Set(Graph.graphData().links.filter((l) => hl.nodes.has(endId(l.source)) && hl.nodes.has(endId(l.target))));
-  refreshStyles();
-}
-
-function refreshStyles() {
-  const active = hl.nodes.size > 0;
-  for (const n of Graph.graphData().nodes) {
-    const p = n.__parts;
-    if (!p) continue;
-    const on = !active || hl.nodes.has(n.id);
-    const isFocus = n.id === hl.focus;
-    const hovered = hoverNode && hoverNode.id === n.id;
-    p.core.material.opacity = on ? 0.95 : 0.1;
-    p.glow.material.opacity = on ? (isFocus ? 0.8 : 0.55) : 0.035;
-    p.glowBase = p.r * (isFocus ? 9 : 7);
-    p.label.visible = SHOW_ALL_LABELS || hovered || (active && on);
-    p.label.material.opacity = hovered || isFocus ? 1 : on ? (active ? 0.92 : 0.72) : 0.07;
-  }
-  Graph.linkColor(linkColor).linkWidth(linkWidth).linkDirectionalParticles(linkParticles);
-}
-
-const nodeById = (id) => Graph.graphData().nodes[id];
-
-function flyTo(node, ms = 1800, dist = 120) {
-  const r = Math.hypot(node.x, node.y, node.z) || 1;
-  const k = 1 + dist / r;
-  Graph.cameraPosition({ x: node.x * k, y: node.y * k + 8, z: node.z * k }, { x: node.x, y: node.y, z: node.z }, ms);
-}
-
-function focusNode(id, { extra = [], fly = true, panel = true } = {}) {
-  const node = nodeById(id);
-  if (!node) return;
-  setHighlight([id, ...(adj.get(id) || []), ...extra], id);
-  if (fly) flyTo(node);
-  if (panel) showPanel(node);
-  pauseDrift();
-}
-
-function focusCluster(ids) {
-  const set = new Set(ids);
-  setHighlight(set, ids[0]);
-  Graph.zoomToFit(1800, 90, (n) => set.has(n.id));
-  hidePanel();
-  pauseDrift();
-}
-
-function clearFocus() {
-  setHighlight([]);
-  hidePanel();
-  document.querySelectorAll('#legend-groups button').forEach((b) => b.classList.remove('active'));
-}
-
-function overview() {
-  clearFocus();
-  Graph.zoomToFit(1400, 60);
-}
-
-// ------------------------------------------------------------------ idle drift
-
-const controls = Graph.controls();
-controls.autoRotateSpeed = 0.45;
-controls.enableDamping = true;
-controls.dampingFactor = 0.08;
-let driftEnabled = prefs.get('drift', true);
-let driftTimer = null;
-function pauseDrift() {
-  controls.autoRotate = false;
-  clearTimeout(driftTimer);
-  if (driftEnabled) driftTimer = setTimeout(() => { controls.autoRotate = true; }, 25000);
-}
-controls.addEventListener('start', pauseDrift);
-controls.autoRotate = driftEnabled;
-
-// ------------------------------------------------------------------ note panel
-
-function renderExcerpt(text) {
-  const html = escapeHtml(text).replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
-    (_, target, alias) => `<button class="wl" type="button" data-title="${target.trim()}">${(alias || target).trim()}</button>`);
-  return html.split(/\n{2,}/).map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('');
-}
-
-function showPanel(node) {
-  $('#panel-group').innerHTML = `<i style="background:${groupColor(node.group)}"></i>${escapeHtml(node.group)}`;
-  $('#panel-title').textContent = node.label;
-  $('#panel-path').textContent = node.path;
-  $('#panel-body').innerHTML = renderExcerpt(node.excerpt);
-  const neighbours = [...(adj.get(node.id) || [])].map(nodeById).filter(Boolean).sort((a, b) => b.degree - a.degree);
-  $('#panel-links').innerHTML = neighbours.length
-    ? neighbours.map((n) => `<button type="button" data-id="${n.id}"><i style="background:${groupColor(n.group)}"></i>${escapeHtml(n.label)}</button>`).join('')
-    : '<span class="panel-path">No connections yet.</span>';
-  $('#panel').classList.add('open');
-  $('#panel').setAttribute('aria-hidden', 'false');
-  document.body.classList.add('panel-open');
-  $('#panel').scrollTop = 0;
-}
-
-function hidePanel() {
-  $('#panel').classList.remove('open');
-  $('#panel').setAttribute('aria-hidden', 'true');
-  document.body.classList.remove('panel-open');
-}
-
-$('#panel-close').addEventListener('click', () => clearFocus());
-$('#panel').addEventListener('click', (e) => {
-  const wl = e.target.closest('.wl');
-  if (wl) {
-    const t = wl.dataset.title.toLowerCase();
-    const n = Graph.graphData().nodes.find((x) => x.label.toLowerCase() === t);
-    return n ? focusNode(n.id) : toast(`No note called “${wl.dataset.title}” yet.`);
-  }
-  const b = e.target.closest('button[data-id]');
-  if (b) focusNode(Number(b.dataset.id));
-});
-
-// ------------------------------------------------------------------ legend
-
-function renderLegend() {
-  const counts = {};
-  Graph.graphData().nodes.forEach((n) => { counts[n.group] = (counts[n.group] || 0) + 1; });
-  $('#legend-groups').innerHTML = groups.filter((g) => counts[g]).map((g) =>
-    `<li><button type="button" data-group="${escapeHtml(g)}"><span class="swatch" style="background:${groupColor(g)};box-shadow:0 0 8px ${groupColor(g)}"></span>${escapeHtml(g)}<span class="count">${counts[g]}</span></button></li>`).join('');
-}
-$('#legend-groups').addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-group]');
-  if (!b) return;
-  const wasActive = b.classList.contains('active');
-  document.querySelectorAll('#legend-groups button').forEach((x) => x.classList.remove('active'));
-  if (wasActive) return overview();
-  b.classList.add('active');
-  const ids = Graph.graphData().nodes.filter((n) => n.group === b.dataset.group).map((n) => n.id);
-  focusCluster(ids);
-});
-
-// ------------------------------------------------------------------ HUD
-
-function updateStats() {
-  $('#stat-notes').textContent = Graph.graphData().nodes.length;
-  $('#stat-links').textContent = Graph.graphData().links.length;
-}
-function tickClock() {
-  $('#stat-clock').textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-}
-setInterval(tickClock, 10000);
 
 let toastTimer;
 function toast(msg, ms = 4200) {
@@ -378,88 +71,148 @@ function toast(msg, ms = 4200) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
+on('toast', (msg) => toast(msg, 6000));
 
-// ------------------------------------------------------------------ state (drives reactor + status line)
+// ------------------------------------------------------------------ the core
 
-let state = 'idle';
-let speechLevel = 0;
-const STATUS_TEXT = { listening: '● listening…', thinking: '● thinking…', speaking: '● speaking', filing: '● filing that away…' };
-function setState(s, label) {
-  state = s === 'filing' ? 'thinking' : s;
-  document.body.dataset.state = state;
-  $('#status').textContent = label ?? STATUS_TEXT[s] ?? '';
-  $('#mic').classList.toggle('live', s === 'listening');
+let core = null;
+try { core = createCore($('#core')); } catch (err) { console.warn('Reactor core unavailable:', err.message); }
+if (!core) document.body.classList.add('no-core');
+let coreAwake = true;     // false while the galaxy covers it
+let coreRate = 5;         // how fast it moves to a new pose
+everyFrame((dt) => {
+  if (!core || !coreAwake) return;
+  const lvl = state === 'speaking' ? 0.3 + 0.7 * Voice.level : state === 'listening' ? 0.5 : state === 'thinking' ? 0.42 : 0.16;
+  core.render(dt, lvl, (bars, t) => Voice.spectrum(bars, t, state), coreRate);
+});
+on('second', (fps) => { if (coreAwake) core?.adapt(fps); });
+on('pointer', (e) => core?.setPointer(e.clientX, e.clientY));
+on('press', (e) => { if (coreAwake && engaged && !e.target.closest('button, a, input, .sheet, #panel')) core?.pulse(e.clientX - innerWidth / 2, e.clientY - innerHeight / 2, 0.55); });
+
+// ------------------------------------------------------------------ HUD <-> galaxy
+
+let view = 'boot';
+let galaxy = null;
+let galaxyPromise = null;
+function getGalaxy() {
+  galaxyPromise ||= import('./galaxy.js').then(({ createGalaxy }) => {
+    galaxy = createGalaxy($('#graph'), { onPick: (id) => { hush(); openNote(id); }, onClear: () => clearFocus() });
+    galaxy.setDrift(prefs.get('drift', true));
+    return galaxy;
+  }).catch((err) => { galaxyPromise = null; throw err; });
+  return galaxyPromise;
+}
+everyFrame(() => { if (galaxy) galaxy.level = state === 'speaking' ? 0.3 + 0.7 * Voice.level : 0; });
+
+let switching = Promise.resolve();
+function go(to, then) { switching = switching.then(() => switchView(to, then)).catch((err) => console.error(err)); return switching; }
+async function switchView(to, then) {
+  if (to === view) { then?.(galaxy); return; }
+  if (!busy) hideAnswer();
+  if (to === 'galaxy') {
+    $('.switch [data-go=galaxy]').classList.add('busy');
+    const slow = setTimeout(() => toast('Opening the galaxy. The first time takes a few seconds.'), 700);
+    let g;
+    try { g = await getGalaxy(); } catch {
+      toast('The galaxy needs an internet connection to load its 3D library.');
+      return;
+    } finally { clearTimeout(slow); $('.switch [data-go=galaxy]').classList.remove('busy'); }
+    view = 'galaxy';
+    document.body.dataset.view = view;
+    $('#hud').inert = true; $('#tabs').inert = true;
+    // Fly through the middle of the reactor and come out among the stars.
+    if (core) { coreRate = 3.4; Object.assign(core.goal, { x: 0, y: 0, size: Math.max(innerWidth, innerHeight) * 1.9, explode: 1.2, tiltX: 0, tiltY: 0, alpha: 0 }); core.pulse(0, 0); }
+    g.start();
+    if (then) then(g); else g.enter();
+    await sleep(reducedMotion ? 0 : 900);
+    coreAwake = false;
+    document.body.classList.add('core-off');
+  } else {
+    view = 'hud';
+    clearFocus();
+    coreAwake = true;
+    document.body.classList.remove('core-off');
+    document.body.dataset.view = view;
+    $('#hud').inert = false; $('#tabs').inert = false;
+    if (core) { coreRate = 3.2; core.pulse(0, 0, 0.8); setTimeout(() => { coreRate = 5; }, 1400); }
+    await sleep(reducedMotion ? 0 : 700);
+    galaxy?.stop();
+  }
+  $$('.switch button').forEach((b) => b.setAttribute('aria-pressed', String(b.dataset.go === view)));
+  renderTries();
 }
 
-// ------------------------------------------------------------------ voice out (speechSynthesis)
+// ------------------------------------------------------------------ note panel
 
-const Voice = {
-  enabled: prefs.get('voice', true),
-  voice: null,
-  speaking: false,
-  token: 0,
-  pick() {
-    if (!('speechSynthesis' in window)) return null;
-    const vs = speechSynthesis.getVoices();
-    const gb = vs.filter((v) => /en[-_]GB/i.test(v.lang));
-    const prefer = [/Google UK English Male/i, /Ryan/i, /George/i, /Thomas/i, /Arthur/i, /Daniel/i, /Oliver/i, /Male/i];
-    for (const p of prefer) {
-      const v = gb.find((x) => p.test(x.name));
-      if (v) return (this.voice = v);
-    }
-    return (this.voice = gb[0] || vs.find((v) => /^en/i.test(v.lang)) || vs[0] || null);
-  },
-  async speak(text) {
-    if (!this.enabled || !('speechSynthesis' in window) || !text) return;
-    const token = ++this.token;
-    speechSynthesis.cancel();
-    await sleep(60);
-    if (!this.voice) this.pick();
-    // Chrome cuts off utterances longer than ~15s, so speak sentence by sentence.
-    const chunks = text.match(/[^.!?;]+[.!?;]+["')\]]*|[^.!?;]+$/g) || [text];
-    this.speaking = true;
-    Wake.pause();
-    setState('speaking');
-    for (const chunk of chunks) {
-      if (token !== this.token) return;
-      await new Promise((resolve) => {
-        const u = new SpeechSynthesisUtterance(chunk.trim());
-        if (this.voice) u.voice = this.voice;
-        u.lang = this.voice?.lang || 'en-GB';
-        u.rate = 1.02;
-        u.pitch = 0.92;
-        u.onstart = () => { speechLevel = 1; };
-        u.onboundary = () => { speechLevel = Math.min(1, speechLevel + 0.55); };
-        u.onend = u.onerror = () => resolve();
-        speechSynthesis.speak(u);
-      });
-    }
-    if (token === this.token) this.finish();
-  },
-  stop() {
-    this.token++;
-    if ('speechSynthesis' in window) speechSynthesis.cancel();
-    if (this.speaking) this.finish();
-  },
-  finish() {
-    this.speaking = false;
-    if (state === 'speaking') setState('idle');
-    Wake.resume();
-  },
-};
-if ('speechSynthesis' in window) speechSynthesis.onvoiceschanged = () => Voice.pick();
+function renderExcerpt(text) {
+  const html = escapeHtml(text).replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g,
+    (_, target, alias) => `<button class="wl" type="button" data-title="${target.trim()}">${(alias || target).trim()}</button>`);
+  return html.split(/\n{2,}/).map((p) => `<p>${p.replace(/\n/g, '<br>')}</p>`).join('');
+}
+const chip = (n) => `<button type="button" data-note="${n.id}"><i style="background:${groupColor(n.group)}"></i>${escapeHtml(n.label)}</button>`;
+const link = (href, text) => `<a class="btn" href="${escapeHtml(href)}" target="_blank" rel="noopener">${text}</a>`;
 
-function stopSpeakingIfBusy() { if (Voice.speaking) Voice.stop(); }
+function showPanel(node) {
+  const m = node.meta || {};
+  $('#panel-group').innerHTML = `<i style="background:${groupColor(node.group)}"></i>${escapeHtml([node.group, m.language, m.updated && new Date(m.updated + 'T12:00').toLocaleDateString('en', { month: 'short', year: 'numeric' })].filter(Boolean).join(', '))}`;
+  decode($('#panel-title'), node.label);
+  $('#panel-actions').innerHTML = [m.live && link(m.live, 'Open it'), m.repo && link(m.repo, 'Code'), m.private && '<span class="tag">Private code</span>', view === 'hud' && `<button type="button" class="btn" data-star="${node.id}">Find its star</button>`].filter(Boolean).join('');
+  $('#panel-body').innerHTML = renderExcerpt(node.excerpt);
+  const near = neighbours(node.id).sort((a, b) => b.degree - a.degree);
+  $('#panel-links').innerHTML = near.length ? near.map(chip).join('') : '<p class="quiet">Nothing connected yet.</p>';
+  const panel = $('#panel');
+  panel.classList.add('open'); panel.inert = false; panel.setAttribute('aria-hidden', 'false');
+  panel.scrollTop = 0;
+  document.body.classList.add('panel-open');
+}
+function hidePanel() {
+  const panel = $('#panel');
+  panel.classList.remove('open'); panel.inert = true; panel.setAttribute('aria-hidden', 'true');
+  document.body.classList.remove('panel-open');
+}
+// Show a note; in the galaxy, fly to its star as well.
+function openNote(id, extra = []) {
+  const node = nodeById(id);
+  if (!node) return;
+  closeSheets();
+  showPanel(node);
+  if (view === 'galaxy') galaxy.focus(id, extra);
+}
+function clearFocus() {
+  hidePanel();
+  galaxy?.clear();
+  $$('#legend-groups button').forEach((b) => b.classList.remove('on'));
+}
+function overview() { clearFocus(); galaxy?.fit(); }
+
+// ------------------------------------------------------------------ legend
+
+function renderLegend() {
+  $('#legend-sub').textContent = `${data.nodes.length} notes, ${data.links.length} connections`;
+  $('#legend-groups').innerHTML = groupCounts().map(([g, n]) =>
+    `<li><button type="button" data-group="${escapeHtml(g)}"><i style="background:${groupColor(g)}"></i><span>${escapeHtml(g === 'ai' ? 'AI' : g)}</span><b>${n}</b></button></li>`).join('');
+}
+$('#legend-groups').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-group]');
+  if (!b) return;
+  const was = b.classList.contains('on');
+  overview();
+  if (was) return;
+  b.classList.add('on');
+  galaxy?.cluster(data.nodes.filter((n) => n.group === b.dataset.group).map((n) => n.id));
+});
+$('#overview').addEventListener('click', overview);
 
 // ------------------------------------------------------------------ voice in (webkitSpeechRecognition)
 
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
 let pttRec = null;
+function hush() { Voice.stop(); }
 
 function startListening() {
-  if (!SR) return toast('Voice input needs Chrome or Edge — typing works everywhere.');
+  if (!SR) return toast('Voice input needs Chrome or Edge. Typing works everywhere.');
   if (pttRec) return stopListening();
-  Voice.stop();
+  hush();
   Wake.pause();
   const rec = new SR();
   pttRec = rec;
@@ -476,9 +229,9 @@ function startListening() {
     $('#q').value = (finalText + interim).trim();
   };
   rec.onerror = (e) => {
-    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('Microphone blocked — click the icon in the address bar and allow the mic.');
+    if (e.error === 'not-allowed' || e.error === 'service-not-allowed') toast('The microphone is blocked. Click the icon in the address bar and allow it.');
     else if (e.error === 'no-speech') toast('I heard nothing, sir. Try again a touch louder.');
-    else if (e.error !== 'aborted') toast(`Mic error: ${e.error}`);
+    else if (e.error !== 'aborted') toast(`Microphone problem: ${e.error}`);
   };
   rec.onend = () => {
     pttRec = null;
@@ -493,25 +246,16 @@ function stopListening() { if (pttRec) pttRec.stop(); }
 
 // Always-on wake word: "Jarvis, what's ..." or "Jarvis" ... (pause) ... "what's ..."
 const Wake = {
-  enabled: false,
-  rec: null,
-  armedUntil: 0,
-  paused: false,
+  enabled: false, rec: null, armedUntil: 0, paused: false,
   start() {
-    if (!SR) { toast('The wake word needs Chrome or Edge.'); return false; }
-    this.enabled = true;
-    this.paused = false;
+    if (!SR) { toast('Listening for “Jarvis” needs Chrome or Edge.'); return false; }
+    this.enabled = true; this.paused = false;
     this.listen();
     return true;
   },
-  stopAll() {
-    this.enabled = false;
-    if (this.rec) { try { this.rec.abort(); } catch {} this.rec = null; }
-  },
-  pause() {
-    this.paused = true;
-    if (this.rec) { try { this.rec.abort(); } catch {} this.rec = null; }
-  },
+  abort() { if (this.rec) { try { this.rec.abort(); } catch { /* already stopped */ } this.rec = null; } },
+  stopAll() { this.enabled = false; this.abort(); },
+  pause() { this.paused = true; this.abort(); },
   resume() {
     this.paused = false;
     if (this.enabled && !this.rec && !pttRec && !Voice.speaking) setTimeout(() => this.listen(), 250);
@@ -531,7 +275,7 @@ const Wake = {
         if (m) {
           const command = m[1].trim();
           if (command.length > 2) { this.armedUntil = 0; submit(command); }
-          else { this.armedUntil = Date.now() + 8000; setState('listening', '● at your service…'); Voice.speak(`Yes, ${status.title}?`); }
+          else { this.armedUntil = Date.now() + 8000; setState('listening', 'At your service'); Voice.speak(`Yes, ${status.title}?`); }
         } else if (Date.now() < this.armedUntil && heard.length > 2) {
           this.armedUntil = 0;
           submit(heard);
@@ -540,7 +284,7 @@ const Wake = {
     };
     rec.onerror = (e) => {
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-        toast('Microphone blocked — wake word switched off.');
+        toast('The microphone is blocked, so listening for “Jarvis” is off.');
         $('#opt-wake').checked = false;
         this.stopAll();
       }
@@ -552,13 +296,15 @@ const Wake = {
     try { rec.start(); } catch { this.rec = null; }
   },
 };
+Voice.onstart = () => { Wake.pause(); setState('speaking'); };
+Voice.onfinish = () => { if (state === 'speaking') setState('idle'); Wake.resume(); };
 
 // ------------------------------------------------------------------ asking
 
 async function post(url, body) {
   await detectHost();
   if (ON_STATIC_HOST && !conn.base) {
-    openConnect('Where does my brain live? Paste the Render URL and your passphrase.');
+    openConnect('Where does my brain live? Paste the Render address and your passphrase.');
     throw new Error('not connected to a brain yet');
   }
   try {
@@ -572,89 +318,88 @@ async function post(url, body) {
 let typing = 0;
 async function typeOut(el, text) {
   const id = ++typing;
+  if (reducedMotion) { el.textContent = text; return; }
+  const words = text.split(/(?<=\s)/);
   el.textContent = '';
-  const step = Math.max(1, Math.round(text.length / 90));
-  for (let i = 0; i < text.length; i += step) {
+  const per = Math.min(34, 1500 / words.length);
+  for (const w of words) {
     if (id !== typing) return;
-    el.textContent = text.slice(0, i + step);
-    await sleep(14);
+    const s = document.createElement('span');
+    s.className = 'word'; s.textContent = w;
+    el.append(s);
+    await sleep(per);
   }
 }
-
+let answerAtScroll = 0;
 function showAnswer(question, text, ids = [], isError = false) {
   const box = $('#answer');
   box.classList.add('show');
   box.classList.toggle('error', isError);
-  $('#answer-q').textContent = question ? `You: ${question}` : '';
+  document.body.classList.add('answering');
+  answerAtScroll = $('#hud').scrollTop;
+  $('#answer-q').textContent = question;
   typeOut($('#answer-text'), text);
   const chips = ids.map(nodeById).filter(Boolean);
-  $('#answer-sources').innerHTML = chips.length
-    ? '<span class="lead">Sources</span>' + chips.map((n) => `<button type="button" data-id="${n.id}"><i style="background:${groupColor(n.group)}"></i>${escapeHtml(n.label)}</button>`).join('')
-    : '';
+  $('#answer-sources').innerHTML = chips.length ? '<span class="lead">From</span>' + chips.map(chip).join('') : '';
 }
-$('#answer-sources').addEventListener('click', (e) => {
-  const b = e.target.closest('button[data-id]');
-  if (b) focusNode(Number(b.dataset.id));
-});
+function hideAnswer() { typing++; $('#answer').classList.remove('show'); document.body.classList.remove('answering'); }
+$('#answer-close').addEventListener('click', () => { hush(); hideAnswer(); });
+// Scrolling on means the answer has been read.
+$('#hud').addEventListener('scroll', () => { if ($('#answer').classList.contains('show') && state === 'idle' && Math.abs($('#hud').scrollTop - answerAtScroll) > innerHeight * 0.35) hideAnswer(); }, { passive: true });
 
 let busy = false;
 async function submit(raw) {
   const text = (raw || '').trim();
   if (!text || busy) return;
-  Voice.stop();
+  hush();
   $('#q').value = '';
   if (REMEMBER_RE.test(text)) return remember(text);
   busy = true;
   setState('thinking');
-  showAnswer(text, '…');
+  showAnswer(text, '');
+  const asked = performance.now();
   try {
     const r = await post('/chat', { message: text, session: SESSION });
+    const took = (performance.now() - asked) / 1000;
+    gauge('reply', `${took.toFixed(1)} s`, 1 - took / 12, took > 8);
     const ids = (r.nodes || []).filter((i) => nodeById(i));
     showAnswer(text, r.answer, ids, !!r.error);
     if (r.brain) setBrain(r.brain, !r.error && !r.brain.startsWith('Offline'));
     refreshQuota();
-    if (r.warning) toast(`Free models busy — answered from the index. (${r.warning})`, 7000);
-    // Fly-to-source: prove where the answer came from (small talk has no sources -> no camera move).
-    if (ids.length >= 4) focusCluster(ids);
-    else if (ids.length) focusNode(ids[0], { extra: ids.slice(1) });
+    if (r.warning) toast(`The free models are busy, so that came straight from the notes. (${r.warning})`, 7000);
+    core?.pulse();
+    // In the galaxy, fly to where the answer came from (small talk has no source, so no flight).
+    if (view === 'galaxy' && ids.length) { if (ids.length >= 4) { hidePanel(); galaxy.cluster(ids); } else openNote(ids[0], ids.slice(1)); }
     setState('idle');
     busy = false;
     await Voice.speak(r.answer);
   } catch (err) {
     showAnswer(text, `I couldn't reach my own server, ${status.title}. Is server.py still running? (${err.message})`, [], true);
-    setState('idle');
   } finally {
     busy = false;
-    if (state !== 'speaking' && state !== 'listening') setState('idle');
+    if (state === 'thinking') setState('idle');
   }
 }
 
-// ------------------------------------------------------------------ total recall: grow the galaxy live
-
+// "Remember that...": files a note and grows a new star for it
 async function remember(text) {
   busy = true;
   setState('filing');
   try {
     const r = await post('/remember', { text });
-    const gd = Graph.graphData();
-    const node = r.node;
-    if (node.id !== gd.nodes.length) {
-      toast('The galaxy changed on disk — reloading to stay in sync.');
+    if (r.node.id !== data.nodes.length) {
+      toast('The notes changed on disk. Reloading to stay in step.');
       return setTimeout(() => location.reload(), 1500);
     }
-    const anchor = r.anchor != null ? gd.nodes[r.anchor] : null;
-    const jitter = () => (Math.random() - 0.5) * 14;
-    node.x = (anchor?.x ?? 0) + jitter();
-    node.y = (anchor?.y ?? 0) + jitter();
-    node.z = (anchor?.z ?? 0) + jitter();
-    node.__born = performance.now();
-    groupColor(node.group); // registers a brand-new group (e.g. "captures") for the legend
+    data.nodes = [...data.nodes, r.node];
+    data.links = [...data.links, ...r.links];
     r.links.forEach(addEdge);
-    Graph.graphData({ nodes: [...gd.nodes, node], links: [...gd.links, ...r.links] });
-    updateStats();
+    gauge('notes', String(data.nodes.length), 1);
     renderLegend();
-    showAnswer(text, r.line, [node.id]);
-    setTimeout(() => focusNode(node.id), 350);
+    galaxy?.add(r.node, r.anchor);
+    showAnswer(text, r.line, [r.node.id]);
+    core?.pulse();
+    if (view === 'galaxy') setTimeout(() => openNote(r.node.id), 350);
     setState('idle');
     busy = false;
     await Voice.speak(r.line);
@@ -666,116 +411,107 @@ async function remember(text) {
   }
 }
 
+// Questions worth asking, drawn from whatever notes are loaded.
+function renderTries() {
+  const top = data.nodes.filter((n) => n.meta?.featured).sort((a, b) => a.meta.featured - b.meta.featured);
+  const list = ['What did I work on most recently?', top[0] && `How does ${top[0].label} work?`, 'Which of my projects use AI?'].filter(Boolean);
+  $('#tries').innerHTML = list.map((t) => `<button type="button" data-ask="${escapeHtml(t)}">${escapeHtml(t)}</button>`).join('');
+}
+
+// ------------------------------------------------------------------ one place for clicks
+
+document.addEventListener('click', (e) => {
+  const el = e.target.closest('[data-ask], [data-go], [data-note], [data-star], [data-cluster], [data-close], .wl');
+  if (!el) return;
+  const d = el.dataset;
+  if (d.ask) submit(d.ask);
+  else if (d.go) go(d.go);
+  else if (d.star) { const id = Number(d.star); closeSheets(); go('galaxy', () => openNote(id)); }
+  else if (d.cluster) { const id = Number(d.cluster); hidePanel(); go('galaxy', (g) => { showPanel(nodeById(id)); g.focus(id); }); }
+  else if (d.note) openNote(Number(d.note));
+  else if (d.close) closeSheets();
+  else if (d.title) { const n = nodeByTitle(d.title); if (n) openNote(n.id); else toast(`There's no note called “${d.title}” yet.`); }
+});
+$('#panel-close').addEventListener('click', clearFocus);
+
+// ------------------------------------------------------------------ sheets: voices and settings
+
+function toggleSheet(id) {
+  const open = !$(`#${id}`).classList.contains('open');
+  closeSheets();
+  if (!open) return;
+  if (id === 'voices') hidePanel();
+  const el = $(`#${id}`);
+  el.classList.add('open'); el.inert = false;
+  $(`#open-${id}`).setAttribute('aria-expanded', 'true');
+  if (id === 'voices') { renderVoices(); requestAnimationFrame(() => $('.voice.on', el)?.scrollIntoView({ block: 'center' })); }
+}
+function closeSheets() {
+  let closed = false;
+  for (const id of ['voices', 'settings']) {
+    const el = $(`#${id}`);
+    if (!el.classList.contains('open')) continue;
+    if (el.contains(document.activeElement)) $(`#open-${id}`).focus();
+    el.classList.remove('open'); el.inert = true; closed = true;
+    $(`#open-${id}`).setAttribute('aria-expanded', 'false');
+  }
+  return closed;
+}
+$('#open-voices').addEventListener('click', () => toggleSheet('voices'));
+$('#open-settings').addEventListener('click', () => toggleSheet('settings'));
+document.addEventListener('pointerdown', (e) => { if (!e.target.closest('.sheet, #open-voices, #open-settings')) closeSheets(); });
+
+$('#opt-voice').checked = Voice.enabled;
+$('#opt-voice').addEventListener('change', (e) => { Voice.enabled = e.target.checked; prefs.set('voice', Voice.enabled); if (!Voice.enabled) hush(); });
+$('#opt-drift').checked = prefs.get('drift', true);
+$('#opt-drift').addEventListener('change', (e) => { prefs.set('drift', e.target.checked); galaxy?.setDrift(e.target.checked); });
+$('#opt-wake').addEventListener('change', (e) => {
+  if (e.target.checked) { if (Wake.start()) toast('Listening. Say “Jarvis” and then your question.'); else e.target.checked = false; } else Wake.stopAll();
+});
+
 // ------------------------------------------------------------------ input wiring
 
 $('#ask').addEventListener('submit', (e) => { e.preventDefault(); submit($('#q').value); });
-$('#q').addEventListener('input', () => { if (Voice.speaking) Voice.stop(); });
+$('#q').addEventListener('input', () => { if (Voice.speaking) hush(); });
 $('#mic').addEventListener('click', () => startListening());
 
 addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && $('#connect').classList.contains('open')) { closeConnect(); return; }
-  if (e.target.closest && e.target.closest('#connect')) return;
+  if (e.target.closest?.('#connect')) return;
   const inField = e.target === $('#q');
   if (e.key === 'Escape') {
-    Voice.stop();
+    hush();
     if (pttRec) stopListening();
-    if (inField) $('#q').blur(); else clearFocus();
+    if (closeSheets()) return;
+    if (inField) $('#q').blur();
+    if ($('#panel').classList.contains('open')) clearFocus(); else hideAnswer();
     return;
   }
   if (inField || e.ctrlKey || e.metaKey || e.altKey || !engaged) return;
-  if (e.key === '/') { e.preventDefault(); $('#q').focus(); }
-  else if (e.key === 'm' || e.key === 'M') { e.preventDefault(); startListening(); }
-  else if (e.key === 'r' || e.key === 'R') overview();
+  const k = e.key.toLowerCase();
+  if (k === '/') { e.preventDefault(); $('#q').focus(); }
+  else if (k === 'm') { e.preventDefault(); startListening(); }
+  else if (k === 'g') go(view === 'galaxy' ? 'hud' : 'galaxy');
+  else if (k === 'v') toggleSheet('voices');
+  else if (k === 'r' && view === 'galaxy') overview();
 });
 
-$('#opt-voice').checked = Voice.enabled;
-$('#opt-voice').addEventListener('change', (e) => { Voice.enabled = e.target.checked; prefs.set('voice', Voice.enabled); if (!Voice.enabled) Voice.stop(); });
-$('#opt-drift').checked = driftEnabled;
-$('#opt-drift').addEventListener('change', (e) => {
-  driftEnabled = e.target.checked;
-  prefs.set('drift', driftEnabled);
-  controls.autoRotate = driftEnabled;
-});
-$('#opt-wake').addEventListener('change', (e) => {
-  if (e.target.checked) {
-    if (Wake.start()) toast('Wake word on — say “Jarvis, …” any time.'); else e.target.checked = false;
-  } else Wake.stopAll();
-});
+// ------------------------------------------------------------------ brain status
 
-// ------------------------------------------------------------------ animation: reactor level, births, sky
-
-// OpenRouter's 50/day allowance -- shown only while an OpenRouter model is the active brain.
+// OpenRouter's 50/day allowance, shown only while an OpenRouter model is the active brain.
 let lastQuota = null;
-const quotaSuffix = (label) => (lastQuota && /^OpenRouter/.test(label) ? ` · ${lastQuota.remaining}/${lastQuota.limit} free today` : '');
-function showQuota(q) {
-  lastQuota = q || null;
-  if (status.brain) $('#stat-brain').textContent = `Brain: ${status.brain}${quotaSuffix(status.brain)}`;
+const quotaSuffix = (label) => (lastQuota && /^OpenRouter/.test(label) ? `, ${lastQuota.remaining} of ${lastQuota.limit} free questions left today` : '');
+function setBrain(label, live) {
+  status.brain = label;
+  $('#stat-brain').textContent = `Thinking with ${label}${quotaSuffix(label)}`;
+  $('#brain-dot').className = 'brain-dot ' + (live ? 'on' : 'off');
+  $('#open-connect').title = `Brain: ${label}`;
 }
+function showQuota(q) { lastQuota = q || null; if (status.brain) $('#stat-brain').textContent = `Thinking with ${status.brain}${quotaSuffix(status.brain)}`; }
 async function refreshQuota() {
   if (status.link !== 'ready') return;
   try { showQuota((await apiFetch('/api/status')).quota); } catch { /* server busy */ }
 }
-
-function setBrain(label, live) {
-  status.brain = label;
-  $('#stat-brain').textContent = `Brain: ${label}${quotaSuffix(label)}`;
-  $('#brain-dot').className = 'brain-dot ' + (live ? 'on' : 'off');
-}
-
-let level = 0.2;
-function frame(now) {
-  const t = now / 1000;
-  let target;
-  if (state === 'speaking') {
-    speechLevel *= 0.94;
-    target = 0.35 + 0.65 * Math.max(speechLevel, 0.25 + 0.2 * Math.abs(Math.sin(t * 9.3) * Math.sin(t * 4.1)));
-  } else if (state === 'listening') target = 0.55 + 0.15 * Math.sin(t * 5);
-  else if (state === 'thinking') target = 0.45 + 0.25 * Math.abs(Math.sin(t * 3.5));
-  else target = 0.18 + 0.08 * Math.sin(t * 1.3);
-  level += (target - level) * 0.18;
-  document.documentElement.style.setProperty('--lvl', level.toFixed(3));
-
-  for (const n of Graph.graphData().nodes) {
-    const p = n.__parts;
-    if (!p) continue;
-    let s = p.glowBase;
-    if (n.__born) {
-      const k = (now - n.__born) / 2600;
-      if (k >= 1) delete n.__born;
-      else s *= 1 + 4.5 * (1 - k) * Math.abs(Math.sin(k * Math.PI * 3));
-    }
-    if (n.id === hl.focus && state === 'speaking') s *= 1 + 0.35 * level;
-    p.glow.scale.setScalar(s);
-  }
-  sky.rotation.y += 0.00004;
-  requestAnimationFrame(frame);
-}
-requestAnimationFrame(frame);
-
-// ------------------------------------------------------------------ boot sequence
-
-let engaged = false;
-const bootLog = $('#boot-log');
-function logLine(html) { const li = document.createElement('li'); li.innerHTML = html; bootLog.appendChild(li); }
-
-async function boot() {
-  updateStats();
-  tickClock();
-  renderLegend();
-  logLine(`Indexing knowledge base… <b>${DATA.meta.count}</b> notes`);
-  await sleep(300);
-  logLine(`Mapping synaptic links… <b>${DATA.meta.links}</b> connections across <b>${groups.length}</b> constellations`);
-  await sleep(300);
-  if (!Voice.voice) Voice.pick();
-  logLine(`Voice synthesis… <b>${escapeHtml(Voice.voice ? Voice.voice.name : 'browser default')}</b>${SR ? '' : ' · mic needs Chrome/Edge'}`);
-  const btn = $('#engage');
-  btn.disabled = false;
-  btn.textContent = 'Engage';
-  btn.focus();
-  connectBrain(); // the galaxy doesn't wait for a sleeping server
-}
-
-function note(html) { if (engaged) toast(html.replace(/<[^>]+>/g, '')); else logLine(html); }
 
 // Free Render servers nap after ~15 idle minutes and take up to a minute to wake.
 async function wakeBrain() {
@@ -783,21 +519,19 @@ async function wakeBrain() {
   // A cold start can hold the first request open for up to a minute, so explain on a timer
   // rather than waiting for a request to fail.
   const explain = setTimeout(() => {
-    setBrain('waking up on Render…', false);
-    note('Cognitive core… <b>waking up</b> (free servers nap; up to a minute)');
+    setBrain('waking up on Render', false);
+    brainStep('waking up, up to a minute');
   }, 2500);
   try {
     while (Date.now() - started < 100000) {
       try {
         const r = await fetch(apiUrl('/api/health'), { cache: 'no-store', signal: AbortSignal.timeout(75000) });
         if (r.ok) return true;
-      } catch { /* still asleep, or a wrong URL */ }
+      } catch { /* still asleep, or a wrong address */ }
       await sleep(3000);
     }
     return false;
-  } finally {
-    clearTimeout(explain);
-  }
+  } finally { clearTimeout(explain); }
 }
 
 let connecting = null;
@@ -805,63 +539,52 @@ function connectBrain() {
   if (!connecting) connecting = doConnect().finally(() => { connecting = null; });
   return connecting;
 }
-
 async function doConnect() {
   status.link = 'connecting';
   await detectHost();
   if (ON_STATIC_HOST && !conn.base) {
     status.link = 'down';
-    setBrain('not connected', false);
-    return openConnect('Where does my brain live? Paste the Render URL and your passphrase.');
+    setBrain('not connected', false); brainStep('not connected');
+    return openConnect('Where does my brain live? Paste the Render address and your passphrase.');
   }
-  setBrain('connecting…', false);
+  setBrain('connecting', false);
   if (!(await wakeBrain())) {
     status.link = 'down';
-    setBrain('unreachable', false);
-    note(`Cognitive core… <b>unreachable</b>${ON_STATIC_HOST ? ' — check the URL under Connection' : ' — is server.py running?'}`);
+    setBrain('unreachable', false); brainStep('unreachable');
     if (ON_STATIC_HOST) openConnect("I can't reach my brain at that address. Is the Render service running?");
+    else toast('I cannot reach my brain. Is server.py running?');
     return;
   }
   let s;
-  try {
-    s = await apiFetch('/api/status');
-  } catch (err) {
+  try { s = await apiFetch('/api/status'); } catch (err) {
     status.link = 'down';
-    setBrain(err.status === 401 ? 'locked — passphrase needed' : 'error', false);
+    setBrain(err.status === 401 ? 'locked, passphrase needed' : 'error', false);
+    brainStep(err.status === 401 ? 'locked' : 'error');
     if (err.status === 401) return openConnect(conn.key ? 'That passphrase was refused, sir.' : 'The brain is locked. Enter your passphrase.');
-    return note(`Cognitive core… <b>${escapeHtml(err.message)}</b>`);
+    return toast(`Brain problem: ${err.message}`);
   }
   status.link = 'ready';
-  Object.assign(status, { count: s.count, title: s.user_title || 'sir', brain: s.brain, backend: s.backend });
+  Object.assign(status, { title: s.user_title || 'sir', brain: s.brain, backend: s.backend });
   setBrain(s.brain, s.backend !== 'offline');
+  brainStep(s.backend === 'offline' ? 'notes only' : s.brain.split('·').pop().trim().split('/').pop());
   showQuota(s.quota);
-  note(`Cognitive core… <b>${escapeHtml(s.brain)}</b>${s.fallbacks ? ` + ${s.fallbacks} fallback models` : ''}`);
   // The live brain is the source of truth: it has captures made from other devices.
-  if (s.count !== Graph.graphData().nodes.length) {
+  if (s.count !== data.nodes.length) {
     try {
       const fresh = await apiFetch('/api/graph');
-      const added = fresh.nodes.length - Graph.graphData().nodes.length;
-      const hadGalaxy = Graph.graphData().nodes.length > 0;
-      loadGraph(fresh);
-      if (hadGalaxy && added > 0) note(`Synced <b>${added}</b> new note${added === 1 ? '' : 's'} from the brain`);
-    } catch { /* keep the bundled galaxy */ }
+      const added = fresh.nodes.length - data.nodes.length;
+      const had = data.nodes.length > 0;
+      replaceData(fresh);
+      renderLegend(); renderTries();
+      if (had && added > 0 && engaged) toast(`${added} new note${added === 1 ? '' : 's'} from the brain`);
+    } catch { /* keep the bundled notes */ }
   }
-}
-
-function loadGraph(payload) {
-  adj.clear();
-  payload.links.forEach(addEdge);
-  payload.nodes.forEach((n) => groupColor(n.group));
-  hl.nodes = new Set(); hl.links = new Set(); hl.focus = null;
-  Graph.graphData({ nodes: payload.nodes, links: payload.links });
-  updateStats();
-  renderLegend();
 }
 
 // ------------------------------------------------------------------ connect dialog
 
-function openConnect(message = '') {
-  $('#connect-msg').textContent = message;
+function openConnect(msg = '') {
+  $('#connect-msg').textContent = msg;
   $('#connect-url').value = conn.base || defaultApi();
   $('#connect-key').value = conn.key;
   $('#connect-url-row').hidden = !ON_STATIC_HOST;
@@ -888,40 +611,75 @@ $('#connect-form').addEventListener('submit', (e) => {
 });
 $('#connect-cancel').addEventListener('click', closeConnect);
 $('#connect-forget').addEventListener('click', () => {
-  store.set('api', '');
-  store.set('key', '');
-  conn.key = '';
-  conn.base = defaultApi();
-  $('#connect-key').value = '';
-  $('#connect-url').value = conn.base;
+  store.set('api', ''); store.set('key', '');
+  conn.key = ''; conn.base = defaultApi();
+  $('#connect-key').value = ''; $('#connect-url').value = conn.base;
   $('#connect-msg').textContent = 'Forgotten on this device.';
 });
 $('#open-connect').addEventListener('click', () => openConnect());
 
+// ------------------------------------------------------------------ boot sequence
+
+let engaged = false;
+function step(id, text, build) {
+  const li = $(`#step-${id}`);
+  li.classList.add('done');
+  decode($('b', li), text, 360);
+  if (core && build) core.goal.build = Math.max(core.goal.build, build);
+}
+const brainStep = (text) => step('brain', text, 1);
+
 function greetingLine() {
   const h = new Date().getHours();
   const part = h < 5 ? 'Good evening' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
-  let line = `${part}, ${status.title}. ${Graph.graphData().nodes.length} notes indexed, all present and accounted for.`;
-  if (status.link === 'connecting') line += ' My brain is still waking up on the server; give me a moment before the hard questions.';
-  else if (status.link === 'down') line += ' I cannot reach my brain just now, so open Connection and we shall sort it out.';
-  else if (status.backend === 'offline') line += ' I am running without an API key, so expect a diligent librarian rather than a genius.';
+  $('#hello').textContent = `${part}, ${status.title}.`;
+  let line = `${part}, ${status.title}. ${data.nodes.length} notes on your work are indexed, and all systems are online.`;
+  if (status.link === 'connecting') line = `${part}, ${status.title}. My brain is still waking up on the server, so give me a moment before the hard questions.`;
+  else if (status.link === 'down') line = `${part}, ${status.title}. I cannot reach my brain just now. Open the connection settings and we shall sort it out.`;
+  else if (status.backend === 'offline') line = `${part}, ${status.title}. I am running without an A.P.I. key, so expect a diligent librarian rather than a genius.`;
   return line;
 }
+
+async function boot() {
+  $('.boot-title').innerHTML = [...'J.A.R.V.I.S.'].map((c, i) => `<span style="--i:${i}" aria-hidden="true">${c}</span>`).join('');
+  if (core) core.jump({ ...bootPose(), build: reducedMotion ? 1 : 0 });
+  addEventListener('resize', () => { if (!engaged && core) Object.assign(core.goal, bootPose()); });
+  const voices = initVoices();
+  initHud();
+  startHud(() => core);
+  renderLegend();
+  renderTries();
+  const beat = reducedMotion ? 0 : 320; // long enough to watch each part lock in
+  await sleep(beat * 1.4);
+  step('notes', `${data.nodes.length} indexed`, 0.34); await sleep(beat);
+  step('links', `${data.links.length} mapped`, 0.6); await sleep(beat);
+  await Promise.race([voices, sleep(600)]);
+  step('voice', Voice.current?.name || 'text only', 0.82);
+  const btn = $('#engage');
+  btn.disabled = false;
+  btn.textContent = 'Engage';
+  btn.focus({ preventScroll: true });
+  connectBrain(); // nothing waits for a sleeping server
+}
+const bootPose = () => { const s = Math.min(innerWidth, innerHeight); return { x: 0, y: -innerHeight * 0.165, size: s * 0.22, explode: 0, tiltX: 0, tiltY: 0, alpha: 1 }; };
 
 async function engage() {
   if (engaged || $('#engage').disabled) return;
   engaged = true;
-  $('#boot').classList.add('gone');
-  // Cinematic entrance: start far out, then sweep in.
-  Graph.cameraPosition({ x: 0, y: 260, z: 1400 }, { x: 0, y: 0, z: 0 }, 0);
-  await sleep(50);
-  Graph.zoomToFit(2600, 60);
-  setTimeout(() => { if (driftEnabled) controls.autoRotate = true; }, 2700);
+  view = 'hud';
+  document.body.dataset.view = view;
+  document.body.dataset.section = 'core';
+  if (core) { core.goal.build = 1; coreRate = 2.6; applyPose(core, corePose()); core.pulse(core.now.x, core.now.y); setTimeout(() => { coreRate = 5; }, 1800); }
+  resetScroll();
   const line = greetingLine();
-  showAnswer('', line);
-  await Voice.speak(line); // this click is the user gesture that unlocks audio
+  warmVoice();
+  setTimeout(() => { $('#boot').hidden = true; $('#hud').focus({ preventScroll: true }); }, reducedMotion ? 0 : 900);
+  // Fetch the 3D library while nothing else is going on, so the first switch is quick.
+  (window.requestIdleCallback || setTimeout)(() => setTimeout(() => import('./galaxy.js').catch(() => {}), 3500));
+  await sleep(reducedMotion ? 0 : 500);
+  await Voice.speak(line); // the click that got us here is what lets the browser play sound
 }
 $('#boot').addEventListener('click', engage);
-$('#engage').addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); engage(); } });
 
 boot();
+if (new URLSearchParams(location.search).has('debug')) window.__jarvis = { core: () => core, go, Voice, data, section: currentSection, galaxy: () => galaxy, emit };
