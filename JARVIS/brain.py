@@ -131,7 +131,8 @@ Personality: a dry, impeccably polite British butler with a razor wit. Address t
 
 How to answer:
 - For questions about the notes: one witty sentence plus the facts, three sentences at most. Never read a note back -- it is already on screen. Use the specific names and numbers from the notes.
-- Answer ONLY from the notes provided in <notes>. If they don't cover the question, say so plainly (with style) instead of guessing.
+- The notes are the user's own, so "I" and "my" in them mean the user: say "you" and "your" back.
+- Answer ONLY from the notes provided in <notes> and the "Most recently updated projects" line under them. If they don't cover the question, say so plainly (with style) instead of guessing.
 - Small talk, jokes and questions about yourself need no notes: answer briefly and in character.
 - Plain spoken English only: no markdown, no bullet points, no emoji, no note numbers in the answer.
 
@@ -140,6 +141,21 @@ SOURCES: <numbers of the notes you actually relied on, most important first, e.g
 or
 SOURCES: none
 (use none for small talk, or when the notes don't answer the question)."""
+
+
+def with_profile(notes, hits):
+    """Add the note marked "kind: profile" (who the user is) so "who am I?" always has a source."""
+    found = {i for _, i in hits}
+    for i, n in enumerate(notes):
+        if n.get("meta", {}).get("kind") == "profile" and i not in found:
+            return hits + [(0.0, i)]
+    return hits
+
+
+def recent_work(notes):
+    """One line built from the "updated" dates notes may carry, for "what did I work on last?"."""
+    dated = sorted(((n["meta"]["updated"], n["title"]) for n in notes if n.get("meta", {}).get("updated")), reverse=True)
+    return "Most recently updated projects: " + ", ".join(f"{t} ({d})" for d, t in dated[:6]) if dated else ""
 
 
 def notes_block(notes, hits):
@@ -427,8 +443,8 @@ SMALL_TALK = [
         "Think nothing of it, {t}. I certainly won't.",
     ]),
     (r"\b(joke|funny|make me laugh)\b", [
-        "I tried to organise a coffee pun competition, {t}, but there was too much grounds for complaint.",
-        "Why did the roaster break up with the barista? Too much pressure, {t}. Nine bars of it.",
+        "I would tell you a UDP joke, {t}, but I could never be sure you got it.",
+        "There are ten kinds of people, {t}: those who read binary, and those who have a social life.",
     ]),
     (r"\b(who|what) are you\b|\byour name\b", [
         "JARVIS, {t}: part butler, part librarian, entirely made of your notes and a little attitude.",
@@ -508,6 +524,7 @@ class Brain:
     def ask(self, session_id, question):
         title = self.cfg.get("user_title", "sir")
         hits = self.index.search(question)
+        cited = with_profile(self.notes, hits)  # what the model sees, and may name as a source
         history = self.sessions.setdefault(session_id or "default", deque(maxlen=HISTORY_TURNS))
         attempts = self.plan()
 
@@ -520,7 +537,7 @@ class Brain:
         for q, a in history:
             messages += [{"role": "user", "content": q}, {"role": "assistant", "content": a}]
         now = time.strftime("%A %d %B %Y, %I:%M %p")
-        messages.append({"role": "user", "content": f"{notes_block(self.notes, hits)}\n\nLocal time: {now}\n\n{question}"})
+        messages.append({"role": "user", "content": f"{notes_block(self.notes, cited)}\n\n{recent_work(self.notes)}\nLocal time: {now}\n\n{question}"})
         system = system_prompt(title)
 
         start = time.time()
@@ -573,7 +590,7 @@ class Brain:
 
         self.sticky = winner
         self.cooldown.pop(winner, None)
-        answer, used = split_sources(raw, hits)
+        answer, used = split_sources(raw, cited)
         if used is None:  # model forgot the SOURCES line: trust retrieval only if it is strong
             used = [i for s, i in hits[:2] if s >= 3.0]
         # Store the bare question (not the note dump) so history stays small. Note numbers

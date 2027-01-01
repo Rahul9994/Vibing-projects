@@ -27,7 +27,10 @@ CONFIG_PATH = os.path.join(ROOT, "config.json")
 EXCERPT_CHARS = 700
 SKIP_DIRS = {".obsidian", ".git", ".trash", "node_modules", "__pycache__"}
 WIKILINK_RE = re.compile(r"\[\[([^\]|#]+)(?:#[^\]|]*)?(?:\|[^\]]*)?\]\]")
-FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*\n", re.S)
+FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*\n", re.S)
+# Optional "key: value" lines at the top of a note that the viewer knows how to show.
+META_KEYS = {"kind", "repo", "also", "live", "language", "created", "updated", "featured", "image", "art",
+             "tags", "line", "private"}
 
 DEFAULT_CONFIG = {
     "api_key": "PUT-YOUR-KEY-HERE",
@@ -101,6 +104,18 @@ def notes_dir_from(cfg, override=None):
     return os.path.normpath(path)
 
 
+def read_meta(text):
+    """The note's frontmatter as a flat dict (simple "key: value" lines, known keys only)."""
+    m = FRONTMATTER_RE.match(text)
+    meta = {}
+    for line in m.group(1).splitlines() if m else ():
+        key, sep, value = line.partition(":")
+        key, value = key.strip().lower(), value.strip().strip("\"'")
+        if sep and value and key in META_KEYS:
+            meta[key] = value
+    return meta
+
+
 def clean_body(text):
     """Note text without frontmatter or the leading '# Title' line."""
     text = FRONTMATTER_RE.sub("", text, count=1).strip()
@@ -131,6 +146,7 @@ def read_note(path, notes_dir):
         "path": rel,
         "group": group,
         "body": body,
+        "meta": read_meta(raw),
         "excerpt": make_excerpt(body),
         "wikilinks": {w.strip().lower() for w in WIKILINK_RE.findall(raw)},
     }
@@ -206,6 +222,7 @@ def graph_payload(notes, pairs):
             "excerpt": n["excerpt"],
             "path": n["path"],
             "degree": degree[i],
+            **({"meta": n["meta"]} if n["meta"] else {}),
         }
         for i, n in enumerate(notes)
     ]
